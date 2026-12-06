@@ -1,150 +1,104 @@
-# Login Page Security Review
+# Login Page Security Review — NV ProjectLab Cybersecurity Interview Task
 
-**NV ProjectLab | Cybersecurity Interview Task**  
-**Scope:** local login application, three security weaknesses, risk assessment, remediation, and a corrected implementation.
+## Project overview
 
-> All intentionally vulnerable code is for a local training lab only. Do not expose it to the internet or use it against systems without explicit authorization.
+This project reviews a deliberately vulnerable DVWA installation running in a local Kali Linux lab. The practical evidence covers brute-force behavior, weak password hashes, and SQL injection. Each finding includes its risk, observed result, and a remediation recommendation.
 
-## 1. Project overview
+## Test environment
 
-This repository contains a minimal Flask + SQLite login application in two versions:
+- **Application:** Damn Vulnerable Web Application (DVWA)
+- **Deployment:** Docker on Kali Linux
+- **Local URL:** `http://127.0.0.1:8080`
+- **DVWA security level:** Low
+- **Tools:** Burp Suite Community Edition, MariaDB CLI, CrackStation, Firefox
+- **Scope:** Local lab only. No external production systems were tested.
 
-- `vulnerable/` demonstrates SQL injection, weak password storage (unsalted MD5), and missing brute-force protection.
-- `fixed/` demonstrates parameterized SQL, salted adaptive password hashing, and per-IP/per-username rate limiting.
-- `tests/` contains automated checks for the corrected implementation.
+### Environment evidence
 
-The task permits either a self-written minimal login page or a vulnerable training application. This project uses a self-written local application. No claim is made that DVWA, Burp Intruder, CrackStation, or a real external target was tested.
+![DVWA container running](screenshots/01-dvwa-container-running.jpg)
 
-## 2. Test environment and setup
+![DVWA security level set to Low](screenshots/02-dvwa-security-level-low.jpg)
 
-- Python 3.10+ recommended
-- Flask 3.x
-- SQLite (included with Python)
-- Localhost only (`127.0.0.1`)
+![Burp Proxy listener](screenshots/03-burp-proxy-listener.jpg)
 
-Create and activate a virtual environment, then install dependencies:
+![Firefox proxy configuration](screenshots/04-firefox-proxy-settings.jpg)
 
-```bash
-python -m venv .venv
-# Linux / macOS
-source .venv/bin/activate
-# Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-```
+## Findings
 
-### Run the intentionally vulnerable version
+### 1. Missing brute-force protection
 
-```bash
-python vulnerable/init_db.py
-python vulnerable/app.py
-```
+**Risk: High**
 
-Open `http://127.0.0.1:5001/login`. Demo credentials: `admin` / `password`. This version is deliberately unsafe and must remain local.
+The DVWA Brute Force module was tested with Burp Intruder against the local lab. The captured results show multiple guesses receiving HTTP 200 responses and no visible rate-limit or temporary lockout response. The response length for the `password` payload differs from the other attempts, which was used as an indicator during the exercise.
 
-### Run the corrected version
+**Evidence:**
 
-Stop the vulnerable server, then run:
+![Brute Force request captured in Burp](screenshots/05-bruteforce-page.jpg)
 
-```bash
-python fixed/init_db.py
-python fixed/app.py
-```
+![Burp Intruder payload positions](screenshots/06-bruteforce-intruder-setup.jpg)
 
-Open `http://127.0.0.1:5000/login`. Demo credentials: `admin` / `password`.
+![Captured Brute Force request](screenshots/07-bruteforce-request-view.jpg)
 
-## 3. Findings and risk assessment
+![Burp Intruder results](screenshots/08-bruteforce-intruder-results.jpg)
 
-| # | Vulnerability | Risk | Why it matters |
-|---|---|---|---|
-| 1 | SQL Injection | Critical | Untrusted username input is concatenated into SQL, which can alter query logic and bypass authentication or expose records. |
-| 2 | Weak password storage (unsalted MD5) | Critical | MD5 is unsuitable for password storage; fast unsalted hashes are vulnerable to offline guessing and precomputed attacks after a database leak. |
-| 3 | Missing brute-force protection | High | Unlimited password guesses allow automated credential guessing and password spraying without application-level throttling. |
+**Remediation:** apply rate limits per account and per IP, add progressive delays, require CAPTCHA only after suspicious activity, use MFA, and monitor failed-login patterns. Avoid permanent account lockouts that attackers could abuse for denial of service.
 
-Risk ratings are qualitative assessments for this demonstration, not the output of a formal audit.
+### 2. Weak password storage
 
-## 4. How the weaknesses are demonstrated locally
+**Risk: Critical**
 
-### 4.1 SQL Injection
+The DVWA `users` table contains unsalted MD5 hashes. The MariaDB output shows the usernames and stored hash values. The CrackStation screenshot shows the hash `5f4dcc3b5aa765d61d8327deb882cf99` matching the password `password`.
 
-In the vulnerable version, `username` is inserted directly into the SQL statement. For a local-only demonstration, submit this username with any password:
+**Evidence:**
 
-```text
-' OR 1=1 -- 
-```
+![Stored password hashes in MariaDB](screenshots/09-weak-password-storage-mariadb.jpg)
 
-The SQL comment causes the password condition to be ignored in the vulnerable query. In the corrected version, the same string is treated as a literal username because the query uses a bound parameter.
+![MD5 hash recovered by CrackStation](screenshots/10-weak-password-storage-crackstation.jpg)
 
-### 4.2 Weak password storage
+**Remediation:** never store plaintext passwords or fast general-purpose hashes such as MD5. Use a password hashing scheme such as Argon2id, scrypt, or bcrypt, with a unique salt per password and appropriately tuned cost parameters.
 
-The vulnerable initializer stores `MD5(password)` without a salt. The corrected initializer uses Werkzeug's `generate_password_hash` with the `scrypt` method, which generates a salted, adaptive password hash. Passwords are verified using `check_password_hash`; they are not decrypted.
+### 3. SQL Injection
 
-### 4.3 Missing brute-force protection
+**Risk: Critical**
 
-The vulnerable version has no attempt tracking. The corrected demo tracks failed attempts by `(IP address, username)` and returns HTTP `429` after five failures within a 60-second window. A successful login clears that key's failure history.
+The DVWA SQL Injection module returned multiple records when the boolean-based input was submitted. A UNION-based test displayed usernames and password hashes from the local training database, demonstrating that untrusted input was being interpreted as SQL syntax.
 
-## 5. Remediation details
+**Evidence:**
 
-### Fix 1: parameterized SQL
+![SQL Injection boolean-based result](screenshots/11-sqli-or-1-1.jpg)
+
+![SQL Injection UNION result showing user hashes](screenshots/12-sqli-union-user-hash-dump.jpg)
+
+**Remediation:** use parameterized queries/prepared statements. Never concatenate user-controlled values into SQL strings. Apply least-privilege database permissions and avoid exposing database errors to end users.
+
+Example:
 
 ```python
-conn.execute(
-    "SELECT id, username, password_hash FROM users WHERE username = ?",
-    (username,),
-)
+cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
 ```
 
-Never build SQL statements by concatenating untrusted input.
+## Risk assessment
 
-### Fix 2: adaptive salted password hashing
-
-```python
-from werkzeug.security import generate_password_hash, check_password_hash
-
-password_hash = generate_password_hash(password, method="scrypt")
-valid = check_password_hash(password_hash, submitted_password)
-```
-
-Use a password-hashing function designed for this purpose, such as Argon2id, scrypt, or bcrypt, with appropriate parameters. Do not use plain MD5 or SHA-1 for password storage.
-
-### Fix 3: rate limiting
-
-The demonstration allows five failed attempts per IP/username pair in a rolling 60-second window, then responds with `429 Too Many Requests`. It avoids a global account lockout, which could let an attacker deny service to a victim by deliberately entering wrong passwords.
-
-## 6. Thought question: 1,000 password attempts per minute
-
-1,000 attempts/minute is about 16.7 attempts/second. I would use layered controls:
-
-1. Apply a rate limit per IP and per account identifier, with shared storage (for example Redis) so limits work across multiple application instances.
-2. Use progressive delays or temporary throttling after repeated failures rather than permanently locking the account.
-3. Add CAPTCHA or another risk-based challenge only after suspicious activity, not for every normal login.
-4. Monitor failed-login patterns and alert on distributed password spraying.
-5. Support MFA and notify users about suspicious sign-in activity.
-6. Return generic authentication errors so the login page does not reveal whether an account exists.
-
-This reduces automated guessing while avoiding unnecessary friction for legitimate users. IP-only limits are insufficient because attackers can distribute attempts across many addresses; account-only hard lockouts can be abused for denial of service.
-
-## 7. Automated verification
-
-Run the tests from the repository root:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-The tests check successful login, rejected invalid credentials, rejection of a SQL-injection-style username, and rate limiting after repeated failures.
-
-## 8. Before / after summary
-
-| Area | Vulnerable version | Corrected version |
+| Finding | Risk | Reason |
 |---|---|---|
-| SQL | String concatenation | Parameterized query |
-| Password storage | Unsalted MD5 | Salted scrypt hash |
-| Repeated failures | No limit | 5 failures / 60 seconds per IP + username (demo) |
+| Missing brute-force protection | High | Repeated guesses were accepted without visible throttling or lockout. |
+| Weak password storage (unsalted MD5) | Critical | A database disclosure can allow fast offline password recovery. |
+| SQL Injection | Critical | Input manipulation exposed records and password hashes from the lab database. |
 
-## 9. Limitations and production recommendations
+## Brute-force protection strategy: 1,000 attempts per minute
 
-The in-memory rate limiter is intentionally simple for a small local demonstration. It resets when the process restarts and is not shared between workers. A production system should use Redis or another shared rate-limit store, HTTPS, CSRF protection where applicable, secure session-cookie settings, MFA, centralized logging, and tested operational controls. The built-in Flask development server is not for production.
+1,000 attempts per minute is approximately 16.7 requests per second. I would combine per-account and per-IP limits, progressive backoff, temporary rather than permanent lockout, risk-based CAPTCHA, MFA, generic authentication errors, and centralized monitoring. A shared rate-limit store such as Redis is required for multi-worker deployments. Account-based controls matter because an attacker can rotate IP addresses; IP-only limits are not sufficient. The goal is to slow automated guessing while keeping normal sign-ins frictionless.
 
-## 10. Conclusion
+## Remediation and corrected version
 
-The project demonstrates three common login weaknesses, assigns risk levels, and provides a corrected implementation with code-level mitigations. The corrected version is accompanied by automated tests so the core security behavior can be checked locally.
+The repository includes a Flask demonstration of a vulnerable login flow and a corrected flow. The corrected implementation should use parameterized SQL, a modern salted password hash (such as scrypt/Argon2id/bcrypt), and shared rate limiting in a production deployment. The DVWA screenshots above are evidence of the local lab tests; they are not screenshots of the Flask demo.
+
+## Limitations
+
+- The screenshots document the actions visible in the local lab. The current evidence set does not include a separate screenshot of the DVWA database reset completion page.
+- The brute-force screenshot shows the tested sample run; it does not demonstrate 1,000 attempts per minute. The 1,000/minute section is a proposed defense design, not a measured load test.
+- Production readiness would additionally require HTTPS, CSRF protections where applicable, secure session configuration, MFA, persistent/shared rate limiting, and monitoring.
+
+## Conclusion
+
+The local DVWA exercise demonstrated three common login-related weaknesses: missing brute-force protection, weak MD5 password storage, and SQL injection. The evidence is included above, along with risk ratings and practical remediation guidance.
